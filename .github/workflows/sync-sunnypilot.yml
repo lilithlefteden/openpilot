@@ -1,0 +1,281 @@
+name: Sync sunnypilot release
+
+# Compares sunnypilot/sunnypilot:release-tizi with this repo's release branch.
+# When the upstream changelog version is newer, staging is the upstream snapshot
+# plus every local release commit except the original snapshot, and a pull
+# request is opened against release.
+#
+# Comment /merge on that pull request to back up release (v2026.002.004) and
+# force-update release to the staged snapshot. The workflow file has to be on
+# the default branch for the schedule and /merge to run.
+
+on:
+  schedule:
+    - cron: "0 15 * * *"
+  workflow_dispatch:
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: sync-sunnypilot-release
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: sunnypilot/sunnypilot
+  UPSTREAM_BRANCH: release-tizi
+  RELEASE_BRANCH: release
+  STAGING_BRANCH: staging
+
+jobs:
+  sync:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Compare changelogs
+        id: compare
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh api -H "Accept: application/vnd.github.raw" \
+            "/repos/${GITHUB_REPOSITORY}/contents/.github/scripts/sync_sunnypilot.py?ref=${GITHUB_SHA}" \
+            > /tmp/sync_sunnypilot.py
+          gh api -H "Accept: application/vnd.github.raw" \
+            "/repos/${GITHUB_REPOSITORY}/contents/CHANGELOG.md?ref=${RELEASE_BRANCH}" \
+            > /tmp/local-changelog.md
+          curl -fsSL -o /tmp/upstream-changelog.md \
+            "https://raw.githubusercontent.com/${UPSTREAM_REPO}/${UPSTREAM_BRANCH}/CHANGELOG.md"
+          python3 /tmp/sync_sunnypilot.py compare /tmp/local-changelog.md /tmp/upstream-changelog.md > /tmp/compare.out
+          cat /tmp/compare.out >> "$GITHUB_OUTPUT"
+          local_version="$(awk -F= '$1=="local_version"{print $2}' /tmp/compare.out)"
+          upstream_version="$(awk -F= '$1=="upstream_version"{print $2}' /tmp/compare.out)"
+          newer="$(awk -F= '$1=="newer"{print $2}' /tmp/compare.out)"
+          {
+            echo "### Changelog"
+            echo "- \`${RELEASE_BRANCH}\`: ${local_version}"
+            echo "- \`${UPSTREAM_REPO}:${UPSTREAM_BRANCH}\`: ${upstream_version}"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$newer" != "true" ]; then
+            echo "Upstream changelog is not newer." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          release_sha="$(gh api "/repos/${GITHUB_REPOSITORY}/git/ref/heads/${RELEASE_BRANCH}" --jq .object.sha)"
+          upstream_sha="$(git ls-remote "https://github.com/${UPSTREAM_REPO}.git" "refs/heads/${UPSTREAM_BRANCH}" | awk '{print $1}')"
+          if [ -z "$upstream_sha" ]; then
+            echo "Could not resolve ${UPSTREAM_REPO}:${UPSTREAM_BRANCH}" >&2
+            exit 1
+          fi
+          {
+            echo "release_sha=${release_sha}"
+            echo "upstream_sha=${upstream_sha}"
+          } >> "$GITHUB_OUTPUT"
+          existing="$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$STAGING_BRANCH" --base "$RELEASE_BRANCH" --state open --json body --jq '.[0].body // ""')"
+          if [ -n "$existing" ] && grep -F "upstream=${upstream_sha} release=${release_sha} " <<< "$existing" >/dev/null; then
+            echo "current=true" >> "$GITHUB_OUTPUT"
+            echo "An open pull request already has this snapshot." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "current=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout release
+        if: steps.compare.outputs.newer == 'true' && steps.compare.outputs.current != 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: release
+          fetch-depth: 0
+          fetch-tags: false
+          persist-credentials: true
+          submodules: false
+
+      - name: Build staging and open pull request
+        if: steps.compare.outputs.newer == 'true' && steps.compare.outputs.current != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GIT_COMMITTER_NAME: github-actions[bot]
+          GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+          LOCAL_VERSION: ${{ steps.compare.outputs.local_version }}
+          UPSTREAM_VERSION: ${{ steps.compare.outputs.upstream_version }}
+          EXPECTED_RELEASE: ${{ steps.compare.outputs.release_sha }}
+          EXPECTED_UPSTREAM: ${{ steps.compare.outputs.upstream_sha }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ "$(git rev-parse origin/release)" != "$EXPECTED_RELEASE" ]; then
+            echo "release moved while this job was starting" >&2
+            exit 1
+          fi
+
+          git remote add sunnypilot "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch sunnypilot "$UPSTREAM_BRANCH"
+          upstream_sha="$(git rev-parse FETCH_HEAD)"
+          if [ "$upstream_sha" != "$EXPECTED_UPSTREAM" ]; then
+            echo "release-tizi moved while this job was starting" >&2
+            exit 1
+          fi
+
+          git show "origin/release:CHANGELOG.md" > /tmp/local-changelog.md
+          git show "${upstream_sha}:CHANGELOG.md" > /tmp/upstream-changelog.md
+          newer="$(python3 /tmp/sync_sunnypilot.py compare /tmp/local-changelog.md /tmp/upstream-changelog.md | awk -F= '$1=="newer"{print $2}')"
+          if [ "$newer" != "true" ]; then
+            echo "Fetched changelogs are not newer. Nothing to do."
+            exit 0
+          fi
+
+          python3 /tmp/sync_sunnypilot.py patches > /tmp/patches.txt
+          git checkout -B "$STAGING_BRANCH" "$upstream_sha"
+          while IFS= read -r sha; do
+            [ -n "$sha" ] || continue
+            if git cherry-pick "$sha"; then
+              continue
+            fi
+            if git diff --quiet && git diff --cached --quiet; then
+              echo "Skipping empty cherry-pick ${sha}"
+              git cherry-pick --skip
+              continue
+            fi
+            echo "Cherry-pick failed: $(git log -1 --format='%h %s' "$sha")" >&2
+            git status --short >&2
+            exit 1
+          done < /tmp/patches.txt
+
+          publish_sha="$(git rev-parse HEAD)"
+          if ! git merge-base --is-ancestor origin/release HEAD; then
+            git merge origin/release --allow-unrelated-histories -s ours --no-edit \
+              -m "Review sunnypilot ${UPSTREAM_VERSION} against release"
+          fi
+
+          git push --force origin "HEAD:refs/heads/${STAGING_BRANCH}"
+          python3 /tmp/sync_sunnypilot.py pr-body \
+            --local-version "$LOCAL_VERSION" \
+            --upstream-version "$UPSTREAM_VERSION" \
+            --upstream-sha "$upstream_sha" \
+            --release-sha "$EXPECTED_RELEASE" \
+            --publish-sha "$publish_sha" \
+            --patches /tmp/patches.txt \
+            --output /tmp/pr-body.md
+
+          existing="$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$STAGING_BRANCH" --base "$RELEASE_BRANCH" --state open --json number --jq '.[0].number // ""')"
+          title="Sync sunnypilot ${UPSTREAM_VERSION}"
+          if [ -n "$existing" ]; then
+            gh pr edit "$existing" --repo "$GITHUB_REPOSITORY" --title "$title" --body-file /tmp/pr-body.md
+            url="$(gh pr view "$existing" --repo "$GITHUB_REPOSITORY" --json url --jq .url)"
+          else
+            url="$(gh pr create --repo "$GITHUB_REPOSITORY" --base "$RELEASE_BRANCH" --head "$STAGING_BRANCH" --title "$title" --body-file /tmp/pr-body.md)"
+          fi
+          echo "Pull request: ${url}" >> "$GITHUB_STEP_SUMMARY"
+
+  merge:
+    if: github.event_name == 'issue_comment' && github.event.issue.pull_request && startsWith(github.event.comment.body, '/merge')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Publish staging to release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          AUTHOR_ASSOCIATION: ${{ github.event.comment.author_association }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          set -euo pipefail
+          command_line="$(printf '%s\n' "$COMMENT_BODY" | head -n 1 | tr -d '\r' | sed 's/[[:space:]]*$//')"
+          if [ "$command_line" != "/merge" ]; then
+            echo "Ignoring comment that does not start with a /merge command."
+            exit 0
+          fi
+          case "$AUTHOR_ASSOCIATION" in
+            OWNER|MEMBER|COLLABORATOR) ;;
+            *)
+              gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body "Only a repository owner or collaborator can run \`/merge\`."
+              exit 0
+              ;;
+          esac
+
+          gh api -H "Accept: application/vnd.github.raw" \
+            "/repos/${GITHUB_REPOSITORY}/contents/.github/scripts/sync_sunnypilot.py?ref=${GITHUB_SHA}" \
+            > /tmp/sync_sunnypilot.py
+
+          pr_json="$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json author,baseRefName,body,headRefName,headRefOid,isCrossRepository,state)"
+          head_ref="$(jq -r .headRefName <<< "$pr_json")"
+          base_ref="$(jq -r .baseRefName <<< "$pr_json")"
+          state="$(jq -r .state <<< "$pr_json")"
+          cross="$(jq -r .isCrossRepository <<< "$pr_json")"
+          author="$(jq -r .author.login <<< "$pr_json")"
+          head_sha="$(jq -r .headRefOid <<< "$pr_json")"
+          jq -r .body <<< "$pr_json" > /tmp/pr-body.md
+
+          deny() {
+            gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body "$1"
+            exit 1
+          }
+
+          if [ "$state" != "OPEN" ]; then
+            deny "\`/merge\` only runs on an open pull request."
+          fi
+          if [ "$cross" != "false" ] || [ "$head_ref" != "$STAGING_BRANCH" ] || [ "$base_ref" != "$RELEASE_BRANCH" ]; then
+            deny "\`/merge\` only runs on the sunnypilot sync pull request (\`${STAGING_BRANCH}\` into \`${RELEASE_BRANCH}\`)."
+          fi
+          if [ "$author" != "github-actions[bot]" ]; then
+            deny "\`/merge\` only runs on the pull request opened by this workflow."
+          fi
+
+          python3 /tmp/sync_sunnypilot.py parse-marker /tmp/pr-body.md | tee /tmp/marker.out
+          marked_release="$(awk -F= '$1=="release_sha"{print $2}' /tmp/marker.out)"
+          marked_publish="$(awk -F= '$1=="publish_sha"{print $2}' /tmp/marker.out)"
+          current_release="$(gh api "/repos/${GITHUB_REPOSITORY}/git/ref/heads/${RELEASE_BRANCH}" --jq .object.sha)"
+          if [ "$current_release" = "$marked_publish" ]; then
+            gh pr close "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --comment "\`release\` already points at this snapshot (\`${marked_publish}\`)."
+            exit 0
+          fi
+          if [ "$current_release" != "$marked_release" ]; then
+            deny "\`release\` moved after this pull request was opened. Run the sync workflow again before \`/merge\`."
+          fi
+
+          parents="$(gh api "/repos/${GITHUB_REPOSITORY}/git/commits/${head_sha}" --jq '[.parents[].sha] | join(" ")')"
+          parent1="$(awk '{print $1}' <<< "$parents")"
+          parent2="$(awk '{print $2}' <<< "$parents")"
+          if [ "$head_sha" = "$marked_publish" ]; then
+            publish_sha="$marked_publish"
+          elif [ "$parent1" = "$marked_publish" ] && [ "$parent2" = "$marked_release" ]; then
+            publish_sha="$marked_publish"
+          else
+            deny "\`staging\` no longer matches the snapshot in this pull request. Run the sync workflow again before \`/merge\`."
+          fi
+
+          gh api -H "Accept: application/vnd.github.raw" \
+            "/repos/${GITHUB_REPOSITORY}/contents/CHANGELOG.md?ref=${current_release}" \
+            > /tmp/release-changelog.md
+          backup="$(python3 /tmp/sync_sunnypilot.py backup-name /tmp/release-changelog.md)"
+          if existing_backup="$(gh api "/repos/${GITHUB_REPOSITORY}/git/ref/heads/${backup}" --jq .object.sha 2>/dev/null)"; then
+            :
+          else
+            existing_backup=""
+          fi
+          if [ -n "$existing_backup" ] && [ "$existing_backup" != "$current_release" ]; then
+            deny "Backup branch \`${backup}\` already exists and points at a different commit. Refusing to overwrite it."
+          fi
+          if [ -z "$existing_backup" ]; then
+            gh api --method POST "/repos/${GITHUB_REPOSITORY}/git/refs" \
+              -f ref="refs/heads/${backup}" \
+              -f sha="$current_release" > /dev/null
+          fi
+          gh api --method PATCH "/repos/${GITHUB_REPOSITORY}/git/refs/heads/${RELEASE_BRANCH}" \
+            -f sha="$publish_sha" \
+            -F force=true > /dev/null
+
+          {
+            echo "Published sunnypilot staging."
+            echo
+            echo "- Backed up \`release\` to [\`${backup}\`](https://github.com/${GITHUB_REPOSITORY}/tree/${backup}) (\`${current_release}\`)"
+            echo "- Force-updated \`release\` to \`${publish_sha}\`"
+          } > /tmp/close-comment.md
+          gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body-file /tmp/close-comment.md
+          gh pr close "$PR_NUMBER" --repo "$GITHUB_REPOSITORY"
+          echo "Backed up release to ${backup} and updated release to ${publish_sha}." >> "$GITHUB_STEP_SUMMARY"
